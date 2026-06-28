@@ -1,0 +1,133 @@
+"""name: Tourism Project MLOps Pipeline
+
+on:
+  push:
+    branches:
+      - main  # Triggers the workflow on push events to the main branch
+
+env:
+  HF_USERNAME: anishacath # Replace with your Hugging Face username
+  HF_DATASET_NAME: tourism_customer_data
+  MLFLOW_TRACKING_URI: ./.mlruns # MLflow will log locally to the repo
+
+jobs:
+
+  register-and-split-data:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install Dependencies
+        run: | # Install minimal dependencies required for data ops
+          python -m pip install --upgrade pip
+          pip install pandas datasets scikit-learn huggingface_hub
+
+      - name: Run Data Registration and Splitting Script
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }} # Access HF_TOKEN from GitHub Secrets
+        run: |
+          python tourism_project/register_and_split_data.py
+
+      - name: Upload MLflow Artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: mlflow-data
+          path: tourism_project/data
+
+
+  train-and-log-model:
+    needs: register-and-split-data # Depends on data registration/splitting
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas datasets scikit-learn mlflow huggingface_hub
+
+      - name: Run Model Training and Logging Script
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }} # Access HF_TOKEN from GitHub Secrets
+        run: |
+          # Set MLFLOW_TRACKING_URI to a local path within the workflow for file-based logging
+          # This allows MLflow to save tracking data within the GitHub Actions runner environment
+          export MLFLOW_TRACKING_URI=file:./mlruns
+          mkdir -p ./.mlruns # Create the directory if it doesn't exist
+          python tourism_project/train_and_log_model.py
+
+      - name: Upload MLflow Tracking Data
+        uses: actions/upload-artifact@v3
+        with:
+          name: mlflow-runs
+          path: mlruns
+
+
+  deploy-streamlit-app:
+    needs: train-and-log-model # Depends on model training being complete
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install Dependencies for Deployment
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r tourism_project/deployment/requirements.txt huggingface_hub mlflow[skinny]
+
+      - name: Download MLflow Artifacts (for model.pkl creation)
+        uses: actions/download-artifact@v3
+        with:
+          name: mlflow-runs
+          path: mlruns
+
+      - name: Load Model and Save as PKL for Deployment
+        run: |
+          # This step recreates the model.pkl needed for the Streamlit app
+          # It needs access to MLflow run data, which is downloaded as an artifact
+          import mlflow
+          import joblib
+          import os
+
+          os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
+          mlflow.set_tracking_uri("file:./mlruns")
+
+          runs = mlflow.search_runs(experiment_names=["DecisionTree_Model_Tuning"], order_by=["start_time DESC"])
+          if runs.empty:
+              raise ValueError("No MLflow runs found for experiment 'DecisionTree_Model_Tuning'.")
+
+          latest_run_id = runs.iloc[0].run_id
+          model_uri = f"runs:/{latest_run_id}/tuned_decision_tree_model"
+          loaded_model = mlflow.pyfunc.load_model(model_uri)
+
+          deployment_model_path = "tourism_project/deployment/model.pkl"
+          joblib.dump(loaded_model, deployment_model_path)
+
+          print(f"Model successfully loaded from MLflow and saved to {deployment_model_path}")
+
+      - name: Push Streamlit App to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }} # Access HF_TOKEN from GitHub Secrets
+          HF_USERNAME: ${{ env.HF_USERNAME }}
+          HF_SPACE_NAME: wellness-tourism-predictor # Name for your Hugging Face Space
+        run: |
+          python tourism_project/deployment/push_to_hub.py
+
+"""
